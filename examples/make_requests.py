@@ -95,6 +95,40 @@ def main() -> int:
         },
     )
 
+    # Last batch fully delivered but the terminal done/end frame is lost:
+    # the decode end must continue directly with zero recomputation.
+    write_json(
+        examples / "requests" / "disconnect_last_batch.json",
+        {
+            "request_id": "example-disconnect-last-batch",
+            "tokens": short_ids,
+            "max_new_tokens": 24,
+            "prefill_wait_ms": 3000,
+            "batch_size": 8,
+            "prefill_format": "compact",
+            "prefill_options": {
+                "drop_done_after_last": True,
+            },
+        },
+    )
+
+    # Transport-volume comparison: the identical long work-order request sent
+    # once over the new compact wire and once forced onto the original NDJSON.
+    common = {
+        "tokens": long_ids,
+        "max_new_tokens": 24,
+        "prefill_wait_ms": 10000,
+        "batch_size": 8,
+    }
+    write_json(
+        examples / "requests" / "compare_compact.json",
+        {**common, "request_id": "example-compare-compact", "prefill_format": "compact"},
+    )
+    write_json(
+        examples / "requests" / "compare_ndjson.json",
+        {**common, "request_id": "example-compare-ndjson", "prefill_format": "ndjson"},
+    )
+
     # Keep the short prompt text next to the requests for reference.
     (examples / "short_workorder_prompt.txt").write_text(SHORT_PROMPT, encoding="utf-8")
     return 0

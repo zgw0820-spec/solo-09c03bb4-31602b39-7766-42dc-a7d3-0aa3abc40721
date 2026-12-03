@@ -35,14 +35,22 @@ class ScriptedStream:
         delays: list[float] | None = None,
         *,
         open_error: Exception | None = None,
+        wire_format: str = "ndjson",
+        bytes_read: int = 0,
     ):
         self._envelopes = envelopes
         self._delays = delays or [0.0] * len(envelopes)
         self._open_error = open_error
         self.idx = 0
         self.closed = False
+        # Telemetry the orchestrator reads after the exchange.
+        self.wire_format = wire_format
+        self.bytes_read = bytes_read
+        # Number of times open() was called (the "at most one prefill" rule).
+        self.open_count = 0
 
     async def open(self) -> None:
+        self.open_count += 1
         if self._open_error is not None:
             raise self._open_error
 
@@ -248,3 +256,128 @@ def test_result_dict_has_required_counts(model: CausalLM):
     assert len(data["continuation_token_ids"]) == 8
     assert isinstance(data["continuation_text"], str)
     assert data["model"]["weights_sha256"]
+    # Legacy scripted stream reports the NDJSON wire telemetry.
+    assert data["prefill_format"] == "ndjson"
+    assert data["prefill_bytes_read"] == 0
+    assert data["wire_format"] == "ndjson"
+    assert data["bytes_read"] == 0
+
+
+def _compact_batch_envelope(
+    model: CausalLM,
+    cache: KVCache,
+    tokens: list[int],
+    seq: int,
+    start: int,
+    end: int,
+    *,
+    final_logits: bool = False,
+) -> dict[str, Any]:
+    """Build a normalized compact batch envelope exactly like the client yields."""
+    logits = model.prefill_chunk(tokens[start:end], cache)
+    batch = end - start
+    n_layers = model.cfg.n_layers
+    ks = [
+        cache.k[layer][cache.length - batch : cache.length].copy() for layer in range(n_layers)
+    ]
+    vs = [
+        cache.v[layer][cache.length - batch : cache.length].copy() for layer in range(n_layers)
+    ]
+    env: dict[str, Any] = {
+        "type": "batch",
+        "wire": "compact",
+        "seq": seq,
+        "start": start,
+        "end": end,
+        "ks": ks,
+        "vs": vs,
+    }
+    if final_logits:
+        env["final_logits"] = logits
+    return env
+
+
+def _build_compact_envelopes(
+    model: CausalLM,
+    tokens: list[int],
+    batch_size: int,
+    *,
+    with_done: bool = True,
+) -> list[dict[str, Any]]:
+    cache = KVCache(model.cfg)
+    bounds = [(lo, min(lo + batch_size, len(tokens))) for lo in range(0, len(tokens), batch_size)]
+    envelopes: list[dict[str, Any]] = []
+    for seq, (start, end) in enumerate(bounds):
+        envelopes.append(
+            _compact_batch_envelope(
+                model, cache, tokens, seq, start, end,
+                final_logits=(seq == len(bounds) - 1),
+            )
+        )
+    if with_done:
+        envelopes.append(
+            {
+                "type": "done",
+                "wire": "compact",
+                "request_id": "unit-compact",
+                "prompt_len": len(tokens),
+                "batch_size": batch_size,
+                "num_batches": len(bounds),
+                "elapsed_ms": 0.1,
+            }
+        )
+    return envelopes
+
+
+def test_compact_envelopes_full_handoff(model: CausalLM):
+    tokens = list(range(4, 44))  # 40 tokens, 5 batches of 8
+    envs = _build_compact_envelopes(model, tokens, 8)
+    stream = ScriptedStream(envs, wire_format="compact", bytes_read=2048)
+    result = _run(model, tokens, stream)
+
+    assert result.status == STATUS_COMPLETE
+    assert result.reused_prompt_tokens == 40
+    assert result.recomputed_prompt_tokens == 0
+    assert result.batches_received == 5
+    assert stream.closed is True
+    assert stream.open_count == 1
+    assert result.prefill_format == "compact"
+    assert result.prefill_bytes_read == 2048
+    assert result.to_response_dict()["raw_response_bytes"] == 2048
+
+    ref, _ = greedy_generate(model, tokens, 16, batch_size=8)
+    assert result.continuation_token_ids == ref
+
+
+def test_compact_all_batches_no_done_continues_without_recompute(model: CausalLM):
+    """Last compact batch (with the single logits copy) + EOF, no end frame."""
+    tokens = list(range(4, 44))  # 40 tokens, 5 batches
+    envs = _build_compact_envelopes(model, tokens, 8, with_done=False)
+    stream = ScriptedStream(envs, wire_format="compact")
+    result = _run(model, tokens, stream, prefill_wait_ms=5000)
+
+    assert result.status == STATUS_DISCONNECT
+    assert "ended before done" in (result.prefill_error or "")
+    assert result.batches_received == 5
+    assert result.reused_prompt_tokens == 40
+    assert result.recomputed_prompt_tokens == 0
+    assert stream.open_count == 1
+
+    ref, _ = greedy_generate(model, tokens, 16, batch_size=8)
+    assert result.continuation_token_ids == ref
+
+
+def test_compact_timeout_mid_stream_takeover_matches_reference(model: CausalLM):
+    """Compact batches 0..2 applied; batch 3 envelope is delayed past the cap."""
+    tokens = list(range(4, 44))  # 40 tokens
+    envs = _build_compact_envelopes(model, tokens, 8, with_done=False)
+    # First three batches are fast; the fourth is "late".
+    stream = ScriptedStream(envs, delays=[0.0, 0.0, 0.0, 0.5, 0.0], wire_format="compact")
+    result = _run(model, tokens, stream, prefill_wait_ms=80)
+
+    assert result.status == STATUS_TIMEOUT
+    assert result.reused_prompt_tokens == 24
+    assert result.recomputed_prompt_tokens == 16
+    assert result.batches_received == 3
+    ref, _ = greedy_generate(model, tokens, 16, batch_size=8)
+    assert result.continuation_token_ids == ref

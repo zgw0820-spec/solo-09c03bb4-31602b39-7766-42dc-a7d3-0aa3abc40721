@@ -32,6 +32,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         base_url=config.prefill_base_url(),
         timeout=httpx.Timeout(connect=5.0, read=None, write=30.0, pool=5.0),
         limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        # Counted prefill body bytes must be the raw response octets: never ask
+        # for compressed encoding (the prefill service does not compress anyway).
+        headers={"Accept-Encoding": "identity"},
     )
     logger.info(
         "decode API ready; prefill_base_url=%s; model sha=%s",
@@ -61,7 +64,10 @@ async def healthz() -> dict:
     return {
         "status": "ok",
         "service": "decode-api",
+        "version": "1.1.0",
         "prefill_base_url": config.prefill_base_url(),
+        "prefill_formats": ["auto", "compact", "ndjson"],
+        "actual_default_format": "compact",
         "model_loaded": model is not None,
         "model": model.model_info() if model is not None else None,
     }
@@ -130,6 +136,8 @@ async def complete(req: CompleteRequest) -> CompleteResponse:
         interval_ms=req.prefill_options.interval_ms,
         tail_delay_ms=req.prefill_options.tail_delay_ms,
         disconnect_after_batches=req.prefill_options.disconnect_after_batches,
+        drop_done_after_last=req.prefill_options.drop_done_after_last,
+        prefill_format=req.prefill_format,
     )
 
     client: httpx.AsyncClient = app.state.http

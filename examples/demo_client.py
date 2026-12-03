@@ -1,6 +1,8 @@
 """End-to-end API demo + consistency check for the two-service stack.
 
-Runs the three shipped request files against a running decode service
+Runs the shipped request scenarios (normal handoff over the default compact
+wire, compact/NDJSON transport comparison, delayed-tail timeout, transport
+disconnect and last-batch/end-frame loss) against a running decode service
 (``http://127.0.0.1:8000`` by default; override with ``BASE_URL``)::
 
     .venv/bin/python examples/demo_client.py
@@ -9,7 +11,8 @@ Runs the three shipped request files against a running decode service
 For every scenario it:
 
 1. POSTs the exact example request to ``/complete``;
-2. prints the handoff status and reused/recomputed token counts;
+2. prints the actual negotiated ``prefill_format`` and raw body byte count,
+   the handoff status and reused/recomputed token counts;
 3. independently runs the same fixed model as a single-process greedy
    generator (``scripts/reference_greedy`` logic via ``app.model``);
 4. asserts the API continuation token ids are exactly equal to the
@@ -34,9 +37,12 @@ from app.model import CausalLM, greedy_generate  # noqa: E402
 
 REQUEST_DIR = ROOT / "examples" / "requests"
 SCENARIOS = [
-    ("normal", "normal.json", "正常交接"),
+    ("normal", "normal.json", "正常交接（默认 compact）"),
+    ("compare_compact", "compare_compact.json", "传输对比-compact"),
+    ("compare_ndjson", "compare_ndjson.json", "传输对比-原NDJSON"),
     ("delayed_tail", "delayed_tail.json", "延迟末段-超时接手"),
     ("disconnect", "disconnect.json", "传输断开接手"),
+    ("last_batch_lost", "disconnect_last_batch.json", "末批收齐-结束帧丢失"),
 ]
 
 
@@ -85,6 +91,8 @@ def main() -> int:
 
             print(f"  status={data['status']}")
             print(f"  message={data['status_message']}")
+            print(f"  prefill_format(actual)={data.get('prefill_format')}  "
+                  f"prefill_bytes_read={data.get('prefill_bytes_read')}")
             print(f"  reused_prompt_tokens={data['reused_prompt_tokens']}  "
                   f"recomputed_prompt_tokens={data['recomputed_prompt_tokens']}  "
                   f"batches={data['batches_received']}/{data['batches_expected']}  "
@@ -118,8 +126,8 @@ def main() -> int:
     if failures:
         print(f"DEMO RESULT: {failures} scenario(s) failed")
         return 1
-    print("DEMO RESULT: all 3 scenarios returned continuations exactly matching "
-          "single-process greedy generation")
+    print(f"DEMO RESULT: all {len(SCENARIOS)} scenarios returned continuations exactly "
+          "matching single-process greedy generation")
     return 0
 
 

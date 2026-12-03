@@ -1,5 +1,6 @@
 .git
 .venv
+.pylibs
 .bootstrap
 __pycache__
 *.pyc
